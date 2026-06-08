@@ -16,6 +16,10 @@ includes("../../lib")
 option("board")
   set_default("ibex-arty-a7-100")
 
+-- We can set the name of the network device here, but it can also be set on the command line with --network-device=some.device.path. This is useful for testing different network devices without having to edit the xmake.lua file.
+option("network-device")
+  set_default("data.board.devices.spi_ethmac")  -- The Network Stack defaults to this value anyway but this is a good example of how to change it.
+
 compartment("sntp_example")
   add_includedirs("../../include")
   add_deps("freestanding", "SNTP")
