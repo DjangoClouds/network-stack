@@ -9,7 +9,7 @@
 #include <debug.hh>
 #include <function_wrapper.hh>
 #include <locks.hh>
-#include <platform-entropy.hh>
+#include <randombytes_wrapper.h>
 #include <sealed_cleanup.hh>
 #include <timeout.h>
 #include <tls.h>
@@ -86,12 +86,6 @@ namespace
 
 	{
 		return STATIC_SEALING_TYPE(TLSConnection);
-	}
-
-	auto rand()
-	{
-		static EntropySource source;
-		return source();
 	}
 
 	ssize_t with_sealed_tls_context(Timeout      *timeout,
@@ -296,6 +290,8 @@ namespace
 				  auto state = br_ssl_engine_current_state(engine);
 				  if ((state & BR_SSL_CLOSED) == BR_SSL_CLOSED)
 				  {
+					  Debug::log("Last error: {}",
+					             br_ssl_engine_last_error(engine));
 					  return -ENOTCONN;
 				  }
 
@@ -305,6 +301,7 @@ namespace
 					  auto [sent, unfinished] = send_records(t, connection);
 					  if (sent == -ECOMPARTMENTFAIL)
 					  {
+						  Debug::log("TCP/IP compartment crashed");
 						  // The TCP/IP stack crashed; tell the
 						  // caller that the link is dead.
 						  return -ENOTCONN;
@@ -355,6 +352,8 @@ namespace
 					  }
 					  if (received <= 0)
 					  {
+						  Debug::log("Last error: {}",
+						             br_ssl_engine_last_error(engine));
 						  // The receive failed. This
 						  // can happen for a number of
 						  // reasons, but most likely
@@ -429,7 +428,7 @@ TLSConnection tls_connection_create(Timeout             *t,
 	br_ssl_client_init(
 	  clientContext.get(), x509Context.get(), trustAnchors, trustAnchorsCount);
 
-	static constexpr size_t                           MinimumBufferSize = 837;
+	static constexpr size_t                           MinimumBufferSize = 1024;
 	std::unique_ptr<unsigned char, decltype(deleter)> iobufIn{
 	  static_cast<unsigned char *>(
 	    heap_allocate(t, allocator, MinimumBufferSize)),
@@ -452,7 +451,12 @@ TLSConnection tls_connection_create(Timeout             *t,
 	                               iobufOut.get(),
 	                               MinimumBufferSize);
 
-	auto entropy = rand();
+	uint8_t entropy[16];
+	if (randombytes(entropy) != 0)
+	{
+		Debug::log("Failed to gather entropy");
+		return nullptr;
+	}
 	br_ssl_engine_inject_entropy(
 	  &clientContext->eng, &entropy, sizeof(entropy));
 
@@ -513,6 +517,7 @@ TLSConnection tls_connection_create(Timeout             *t,
 		{
 			if (receive_records(t, context) <= 0)
 			{
+				Debug::log("Last error: {}", br_ssl_engine_last_error(engine));
 				return nullptr;
 			}
 		}
@@ -548,6 +553,8 @@ ssize_t tls_connection_send(Timeout      *t,
 			  auto state = br_ssl_engine_current_state(engine);
 			  if ((state & BR_SSL_CLOSED) == BR_SSL_CLOSED)
 			  {
+				  Debug::log("Last error: {}",
+				             br_ssl_engine_last_error(engine));
 				  return -ENOTCONN;
 			  }
 			  if ((state & BR_SSL_SENDREC) == BR_SSL_SENDREC)
@@ -557,6 +564,7 @@ ssize_t tls_connection_send(Timeout      *t,
 				  auto [sent, unfinished] = send_records(t, connection);
 				  if (sent == -ECOMPARTMENTFAIL)
 				  {
+					  Debug::log("TCP/IP compartment crashed");
 					  // The TCP/IP stack crashed; tell the
 					  // caller that the link is dead.
 					  return -ENOTCONN;

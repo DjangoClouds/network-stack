@@ -249,6 +249,9 @@ namespace
 			size_t currentSize = size();
 			void  *currentBase =
 			  resize_if_needed(base(), currentSize, capacity(), sizeof(T));
+
+			buffer = CHERI::Capability<T>{static_cast<T *>(currentBase)};
+
 			SmallTableBase::insert(
 			  currentBase, currentSize * sizeof(T), &element, sizeof(T));
 			set_size(currentSize + 1);
@@ -256,15 +259,17 @@ namespace
 
 		/**
 		 * Removes an element from the table.  Does nothing if the element is
-		 * not present.
+		 * not present. Returns whether or not the element was removed.
 		 */
-		void remove(const T &element)
+		bool remove(const T &element)
 		{
 			if (SmallTableBase::remove(
 			      base(), size() * sizeof(T), &element, sizeof(T)))
 			{
 				set_size(size() - 1);
+				return true;
 			}
+			return false;
 		}
 
 		/**
@@ -387,6 +392,60 @@ namespace
 	}
 
 	/**
+	 * Test on small table resize.
+	 * This test adds excessive elements to the table and tests whether
+	 * the resize function works correctly.
+	 */
+	void test_small_table_growth()
+	{
+		Debug::log("Testing SmallTable resize");
+
+		SmallTable<int> table;
+
+		for (int i = 0; i < 8; ++i)
+		{
+			table.insert(i);
+		}
+
+		Debug::log("Inserted 8 elements successfully");
+		/**
+		 * Inspect the size and capacity before triggering resize().
+		 */
+		Debug::Assert(
+		  table.size() == 8, "Size is {}, should be 8", table.size());
+		Debug::Assert(table.capacity() == 8,
+		              "Capability is {}, should be 8",
+		              table.capacity());
+		Debug::log("Try inserting the 9th element, should trigger resize().");
+
+		table.insert(8);
+
+		/**
+		 * Inspect the size after triggering resize().
+		 */
+		Debug::Assert(
+		  table.size() == 9, "Size is {}, should be 9", table.capacity());
+		Debug::Assert(table.capacity() == 2 * 8,
+		              "Capability is {:d}, should be 16",
+		              table.capacity());
+		Debug::log("After ninth insertion: size {:d}, capacity {:d}",
+		           table.size(),
+		           table.capacity());
+
+		/**
+		 * Inspect the capability is still valid.
+		 */
+		Debug::log("Try accessing the resized table. "
+		           "This should not trigger a hardware exception. "
+		           "If the test stops here, it probably triggered one.");
+		int first = *table.begin();
+		Debug::log("Access succeeded, see if we can read the 9th element.");
+		Debug::Assert(table.contains(8),
+		              "Does not contain the newly added element '8'.");
+		Debug::log("Small table resizing test finished.");
+	}
+
+	/**
 	 * This is used to synchronize with the TCP/IP stack during resets.
 	 */
 	std::atomic<uint8_t> *tcpipRestartState = nullptr;
@@ -504,7 +563,7 @@ namespace
 			tcpServerPorts.clear();
 		}
 
-		void remove_endpoint(IPProtocolNumber protocol,
+		bool remove_endpoint(IPProtocolNumber protocol,
 		                     Address          endpoint,
 		                     uint16_t         localPort,
 		                     uint16_t         remotePort)
@@ -516,7 +575,7 @@ namespace
 			auto guardedTable = permitted_endpoints(protocol);
 			auto &[g, table]  = guardedTable;
 			ConnectionTuple tuple{endpoint, localPort, remotePort};
-			table.remove(tuple);
+			return table.remove(tuple);
 		}
 
 		void add_server_port(uint16_t localPort)
@@ -668,7 +727,7 @@ namespace
 				[[fallthrough]];
 			case IPProtocolNumber::TCP:
 			{
-				if (ipv4Header->body_offset() < sizeof(ipv4Header))
+				if (ipv4Header->body_offset() < sizeof(*ipv4Header))
 				{
 					Debug::log("Body offset is {} but IPv4 header is {} bytes",
 					           ipv4Header->body_offset(),
@@ -744,7 +803,7 @@ namespace
 					    ((ntohs(tcpHeader->bitfield) & TCPBitfieldACKMask) ==
 					     0))
 					{
-						if (currentClientCount + 1 >=
+						if (currentClientCount + 1 >
 						    FirewallMaximumNumberOfClients)
 						{
 							// Maximum number of client connections
@@ -923,6 +982,7 @@ void __cheri_compartment("Firewall") ethernet_run_driver()
 {
 	// Test the small table (does nothing in release builds).
 	test_small_table();
+	test_small_table_growth();
 	// Sleep until the driver is initialized.
 	for (int barrierState = barrier; barrier != 2;)
 	{
@@ -1030,10 +1090,12 @@ void firewall_remove_tcpipv4_remote_endpoint(uint32_t remoteAddress,
                                              uint16_t localPort,
                                              uint16_t remotePort)
 {
-	EndpointsTable<uint32_t>::instance().remove_endpoint(
-	  IPProtocolNumber::TCP, remoteAddress, localPort, remotePort);
-	if (EndpointsTable<uint32_t>::instance().is_server_port(localPort))
+	if (EndpointsTable<uint32_t>::instance().remove_endpoint(
+	      IPProtocolNumber::TCP, remoteAddress, localPort, remotePort) &&
+	    EndpointsTable<uint32_t>::instance().is_server_port(localPort))
 	{
+		// Decrease the number of clients only if we actually removed
+		// an entry from the endpoints table.
 		currentClientCount--;
 	}
 }

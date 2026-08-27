@@ -118,6 +118,23 @@ namespace
 				  Debug::log("Failed to unseal socket");
 				  return -EINVAL;
 			  }
+			  /*
+			   * We are not holding the socket lock here, but still doing
+			   * dereference of the socket, which can lead to an UAF error.
+			   * To address this, we use ephemeral call before dereferencing
+			   * the socket.
+			   */
+			  int result =
+			    heap_claim_ephemeral(TimeoutWaitForever, socket, nullptr);
+			  if (result != 0)
+			  {
+				  /*
+				   * The result cannot be -ETIMEDOUT, since we have unlimited
+				   * timeout. Return -EINVAL if socket is neither null nor a
+				   * valid pointer at the end.
+				   */
+				  return result;
+			  }
 			  if (socket->socketEpoch != currentSocketEpoch.load())
 			  {
 				  Debug::log(
@@ -415,16 +432,10 @@ namespace
  * an attempted three-way-handshake failed. We can use it to tell the firewall
  * to remove the hole.
  *
- * It is also worth noting that this will never be called if *we* close the
- * socket through `FreeRTOS_closesocket`.
- *
- * This is because FreeRTOS+TCP does not do a three-way handshake close when
- * the socket is closed through `FreeRTOS_socketclose()`. Instead, FreeRTOS+TCP
- * sends a FIN to the peer and destroys the socket immediately. Any further
- * packet from the peer is answered with a RST (as a spurious packet).  Because
- * the socket is destroyed in a state when the TCP connection has not been
- * properly closed (it is just in the "FIN sent" stage, i.e., FIN Wait-1), the
- * callback is not called.
+ * Note that this may or may not be called if *we* close the socket through
+ * `FreeRTOS_closesocket`: if the remote peer does not complete the termination
+ * handshake or if our timeout runs out, the connection may be left dangling,
+ * in which case this callback will not be called.
  */
 static void on_tcp_connect(Socket_t socket, BaseType_t isConnected)
 {
@@ -614,7 +625,8 @@ Socket network_socket_accept_tcp(Timeout            *timeout,
                                  uint16_t           *port)
 {
 	Socket socket = nullptr;
-	with_sealed_socket(
+	int    retVal = with_sealed_socket(
+	  timeout,
 	  [&](SealedSocket *listeningSocket) {
 		  if (!check_timeout_pointer(timeout))
 		  {
@@ -627,24 +639,39 @@ Socket network_socket_accept_tcp(Timeout            *timeout,
 		  if (socketWrapper == nullptr)
 		  {
 			  Debug::log("Failed to allocate socket wrapper.");
-			  return -EINVAL;
+			  return -ENOMEM;
 		  }
 
 		  socketWrapper->socketEpoch = currentSocketEpoch.load();
 
 		  struct freertos_sockaddr addressTmp;
 		  uint32_t                 addressLength = sizeof(addressTmp);
-		  auto                     rawSocket     = FreeRTOS_accept(
-		    listeningSocket->socket, &addressTmp, &addressLength);
-		  if (rawSocket == nullptr)
+		  FreeRTOS_Socket_t       *rawSocket     = nullptr;
+
+		  // acceptResult: 0 = valid socket || -EINVAL = FREERTOS_INVALID_SOCKET
+		  // || -ETIMEDOUT = timed out
+		  int acceptResult = with_freertos_timeout(
+		    timeout,
+		    listeningSocket->socket,
+		    FREERTOS_SO_RCVTIMEO,
+		    [&]() -> int {
+			    rawSocket = FreeRTOS_accept(
+			      listeningSocket->socket, &addressTmp, &addressLength);
+			    if (rawSocket == nullptr)
+			    {
+				    return -ETIMEDOUT;
+			    }
+			    if (rawSocket == FREERTOS_INVALID_SOCKET)
+			    {
+				    return -EINVAL;
+			    }
+			    return 0; // returns a valid socket
+		    });
+
+		  if (acceptResult != 0)
 		  {
-			  Debug::log("Failed to create socket.");
-			  // This cannot fail unless buggy - we know that we
-			  // successfully allocated the token with this malloc
-			  // capability. Same for other calls to `token_obj_destroy`
-			  // in this function.
 			  token_obj_destroy(mallocCapability, socket_key(), sealedSocket);
-			  return -EINVAL;
+			  return acceptResult;
 		  }
 		  socketWrapper->socket = rawSocket;
 
@@ -726,6 +753,15 @@ Socket network_socket_accept_tcp(Timeout            *timeout,
 		  return 0;
 	  },
 	  sealedListeningSocket);
+
+	if (retVal != 0)
+	{
+		__clang_ignored_warning_push("-Wcheri-capability-misuse");
+		auto errCode = reinterpret_cast<Socket>(retVal);
+		__clang_ignored_warning_pop();
+		return errCode;
+	}
+
 	return socket;
 }
 
@@ -734,6 +770,10 @@ int network_socket_connect_tcp_internal(Timeout       *timeout,
                                         NetworkAddress address,
                                         short          port)
 {
+	if (!check_timeout_pointer(timeout))
+	{
+		return -EINVAL;
+	}
 	return with_sealed_socket(
 	  [&](SealedSocket *socket) {
 		  bool                     isIPv6 = socket->socket->bits.bIsIPv6;
@@ -764,8 +804,15 @@ int network_socket_connect_tcp_internal(Timeout       *timeout,
 			  case -pdFREERTOS_ERRNO_EISCONN: // already connected
 				  Debug::log("Successfully connected to server");
 				  return 0;
+			  /**
+			   * In certain cases, `FreeRTOS_connect` may return
+			   * -ENOTCONN if the connection times out. This is not
+			   *  publicly documented.
+			   */
+			  case -pdFREERTOS_ERRNO_ENOTCONN:
 			  case -pdFREERTOS_ERRNO_EWOULDBLOCK:
 			  case -pdFREERTOS_ERRNO_ETIMEDOUT:
+				  Debug::log("Timed out while connecting");
 				  return -ETIMEDOUT;
 		  }
 	  },
@@ -792,16 +839,30 @@ int network_socket_close(Timeout            *t,
 	{
 		return -EINVAL;
 	}
+	/*
+	 * Since the lock can be set for destruction under
+	 * network stack reset scenario, we use the lockless
+	 * version of with_sealed_socket here.
+	 */
 	return with_sealed_socket(
 	  [=](SealedSocket *socket) {
+		  /*
+		   * Since with_sealed_socket has an internal
+		   * ephemeral call, socket won't be freed until
+		   * the first cross-compartment call: heap_can_free.
+		   * So before we make that call, save a snapshot
+		   * of the internal fields of the wrapper.
+		   */
+		  auto rawSocket   = socket->socket;
+		  auto socketEpoch = socket->socketEpoch;
 		  // We will fail to lock if the socket is coming from
 		  // a previous instance of the network stack as it set
 		  // for destruction. Ignore the failure: we will not
 		  // call the FreeRTOS API on it anyways.
 		  LockGuard g{socket->socketLock, t};
-		  if (g || (socket->socketEpoch != currentSocketEpoch.load()))
+		  if (g || (socketEpoch != currentSocketEpoch.load()))
 		  {
-			  if (socket->socketEpoch != currentSocketEpoch.load())
+			  if (socketEpoch != currentSocketEpoch.load())
 			  {
 				  Debug::log(
 				    "Destroying a socket from a previous instance of the "
@@ -811,7 +872,7 @@ int network_socket_close(Timeout            *t,
 			  }
 			  // Since we free the socket and the token at the end after
 			  // terminating the socket, ensure that the frees won't fail
-			  if (heap_can_free(mallocCapability, socket->socket) != 0 ||
+			  if (heap_can_free(mallocCapability, rawSocket) != 0 ||
 			      token_obj_can_destroy(
 			        mallocCapability, socket_key(), sealedSocket) != 0)
 			  {
@@ -822,7 +883,6 @@ int network_socket_close(Timeout            *t,
 				  // again with the right capability.
 				  return -EINVAL;
 			  }
-			  bool isTCP = socket->socket->ucProtocol == FREERTOS_IPPROTO_TCP;
 			  // Shut down the socket and close the firewall.
 			  //
 			  // Don't call `FreeRTOS_shutdown` if the socket is
@@ -830,15 +890,45 @@ int network_socket_close(Timeout            *t,
 			  // stack (the socket is invalid anyways). Don't close
 			  // the firewall either as this was already done
 			  // during the reset.
-			  if (socket->socketEpoch == currentSocketEpoch.load())
+			  if (socketEpoch == currentSocketEpoch.load())
 			  {
-				  auto rawSocket = socket->socket;
-
-				  // Do not bother with the return value:
-				  // `FreeRTOS_shutdown` fails if the TCP
+				  bool isTCP = rawSocket->ucProtocol == FREERTOS_IPPROTO_TCP;
+				  // Nothing to do if `FreeRTOS_shutdown`
+				  // fails: this happens only if the TCP
 				  // connection is dead, which is likely to
 				  // happen in practice and has no impact here.
-				  FreeRTOS_shutdown(rawSocket, FREERTOS_SHUT_RDWR);
+				  if (FreeRTOS_shutdown(rawSocket, FREERTOS_SHUT_RDWR) == 0)
+				  {
+					  // Wait for `FreeRTOS_recv` to return
+					  // ENOTCONN or EINVAL, indicating
+					  // that the connection was properly
+					  // closed. We need to do this to
+					  // allow for the TCP connection
+					  // termination handshake to happen
+					  // (otherwise we will leave the
+					  // connection dangling).
+					  bool terminated = false;
+					  do
+					  {
+						  auto ret = with_freertos_timeout(
+						    t, rawSocket, FREERTOS_SO_RCVTIMEO, [&] {
+							    return FreeRTOS_recv(
+							      rawSocket, nullptr, 1, FREERTOS_MSG_PEEK);
+						    });
+
+						  // `FreeRTOS_recv` can return
+						  // other error codes; we can
+						  // safely ignore them.
+						  terminated = (ret == -pdFREERTOS_ERRNO_ENOTCONN) ||
+						               (ret == -pdFREERTOS_ERRNO_EINVAL);
+
+						  if (!terminated && t->may_block())
+						  {
+							  Timeout sleep{1};
+							  thread_sleep(&sleep);
+						  }
+					  } while (!terminated && t->may_block());
+				  }
 
 				  auto localPort = htons(rawSocket->usLocalPort);
 				  if (rawSocket->bits.bIsIPv6)
@@ -859,6 +949,16 @@ int network_socket_close(Timeout            *t,
 						  // Otherwise close the
 						  // corresponding firewall
 						  // hole.
+						  //
+						  // The firewall hole may
+						  // already have been closed
+						  // by `on_tcp_connect` if the
+						  // TCP termination handshake
+						  // completed, but we cannot
+						  // be certain of it since it
+						  // depends on the remote
+						  // peer. Attempting to close
+						  // it a second time is fine.
 						  if (rawSocket->u.xTCP.eTCPState == eTCP_LISTEN)
 						  {
 							  firewall_remove_tcpipv6_server_port(localPort);
@@ -885,7 +985,7 @@ int network_socket_close(Timeout            *t,
 						  // socket, which shouldn't
 						  // happen here.
 						  struct freertos_sockaddr address = {0};
-						  FreeRTOS_GetRemoteAddress(socket->socket, &address);
+						  FreeRTOS_GetRemoteAddress(rawSocket, &address);
 
 						  if (rawSocket->u.xTCP.eTCPState == eTCP_LISTEN)
 						  {
@@ -906,7 +1006,7 @@ int network_socket_close(Timeout            *t,
 				  }
 			  }
 			  int ret = 0;
-			  if (socket->socketEpoch == currentSocketEpoch.load())
+			  if (socketEpoch == currentSocketEpoch.load())
 			  {
 				  Debug::Assert(!ds::linked_list::is_singleton(&(socket->ring)),
 				                "The socket should be present in the list.");
@@ -923,7 +1023,7 @@ int network_socket_close(Timeout            *t,
 				  // clean up the memory. This returns 1 on success.
 				  // Again, do not do this if the socket is from a
 				  // previous instance of the network stack.
-				  auto closeStatus = close_socket_retry(t, socket->socket);
+				  auto closeStatus = close_socket_retry(t, rawSocket);
 				  if (closeStatus == 0)
 				  {
 					  // The only reason why this would fail is internal
@@ -946,7 +1046,7 @@ int network_socket_close(Timeout            *t,
 			  }
 
 			  // Drop the caller's claim on the socket.
-			  if (heap_free(mallocCapability, socket->socket) != 0)
+			  if (heap_free(mallocCapability, rawSocket) != 0)
 			  {
 				  // This is not supposed to happen, since we did a
 				  // `heap_can_free` earlier (unless we did not have
